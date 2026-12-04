@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="description" content="打开就能写，写完可以导出长图的离线记事本。" />
+    <title>Notepad</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --paper: #f8f7f3;
+        --ink: #242422;
+        --caret: #2855b5;
+        --note-font: 'Noto Sans SC', system-ui, sans-serif;
+        --edge: max(1.375rem, env(safe-area-inset-left), env(safe-area-inset-right));
+        --right: max(1.375rem, env(safe-area-inset-right));
+        --bottom: max(1.25rem, env(safe-area-inset-bottom));
+        font-family: var(--note-font);
+        background: var(--paper);
+        color: var(--ink);
+      }
+
+      body {
+        margin: 0;
+        overflow: hidden;
+      }
+
+      .paper {
+        position: fixed;
+        inset-inline: 0;
+        top: var(--viewport-top, 0px);
+        height: var(--viewport-height, 100dvh);
+      }
+
+      #note {
+        box-sizing: border-box;
+        display: block;
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding-block: max(clamp(1.75rem, 7vh, 5rem), env(safe-area-inset-top)) calc(var(--bottom) + 4.25rem);
+        padding-inline: max(var(--edge), (100% - 38.25rem) / 2);
+        border: 0;
+        border-radius: 0;
+        outline: 0;
+        resize: none;
+        background: var(--paper);
+        color: var(--ink);
+        caret-color: var(--caret);
+        font: 400 1.125rem / 1.65 var(--note-font);
+        font-variant-numeric: tabular-nums;
+        text-align: left;
+        white-space: pre-wrap;
+        overflow-wrap: break-word;
+        tab-size: 4;
+      }
+
+      #note::selection {
+        background: #dce6fb;
+        color: var(--ink);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        #note {
+          caret-animation: manual;
+        }
+      }
+
+      #export {
+        position: absolute;
+        right: var(--right);
+        bottom: var(--bottom);
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0.45rem 1rem;
+        border: 1px solid #d9d6ce;
+        border-radius: 999px;
+        background: #fffefa;
+        color: var(--ink);
+        font: 400 0.875rem / 1.5 var(--note-font);
+        cursor: pointer;
+      }
+
+      @media (hover: hover) {
+        #export:hover {
+          border-color: #a9afbb;
+          background: #fff;
+        }
+      }
+
+      #export:focus-visible {
+        outline: 2px solid var(--caret);
+        outline-offset: 3px;
+      }
+
+      #export:active {
+        background: #eceae3;
+      }
+
+      #export[aria-busy='true'] {
+        cursor: progress;
+      }
+
+      #export-status {
+        position: absolute;
+        right: var(--right);
+        bottom: calc(var(--bottom) + 3.5rem);
+        max-width: min(22rem, calc(100% - 2 * var(--edge)));
+        margin: 0;
+        font-size: 0.875rem;
+        line-height: 1.5;
+        pointer-events: none;
+      }
+
+      #export-status:not(:empty) {
+        padding: 0.625rem 0.875rem;
+        border: 1px solid #d9d6ce;
+        border-radius: 0.625rem;
+        background: #fffefa;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="paper" aria-label="记事本">
+      <textarea id="note" aria-label="正文" autocomplete="off" spellcheck="false"></textarea>
+      <button id="export" type="button" hidden>导出长图</button>
+      <p id="export-status" role="status"></p>
+    </main>
+    <script type="module">
+      import '@fontsource/noto-sans-sc/400.css'
+
+      const MAX_IMAGE_SIDE = 16_384
+      const MAX_IMAGE_PIXELS = 16_777_216
+      const graphemes = new Intl.Segmenter('zh-CN', { granularity: 'grapheme' })
+
+      class ImageTooLongError extends Error {}
+
+      function measureLines(text, style, width, maxHeight) {
+        const mirror = document.createElement('div')
+        mirror.setAttribute('aria-hidden', 'true')
+        Object.assign(mirror.style, {
+          position: 'fixed',
+          top: '0',
+          left: '0',
+          visibility: 'hidden',
+          width: `${width}px`,
+          font: `${style.fontWeight} ${style.fontSize} / ${style.lineHeight} ${style.fontFamily}`,
+          fontVariantNumeric: style.fontVariantNumeric,
+          whiteSpace: style.whiteSpace,
+          overflowWrap: style.overflowWrap,
+          tabSize: style.tabSize,
+        })
+
+        const content = document.createTextNode(text)
+        mirror.append(content)
+        document.body.append(mirror)
+
+        try {
+          if (mirror.getBoundingClientRect().height > maxHeight) throw new ImageTooLongError()
+
+          // 让浏览器决定换行位置，导出时沿用编辑区的断行规则。
+          const range = document.createRange()
+          const lines = []
+          const halfLineHeight = parseFloat(style.lineHeight) / 2
+          let start = 0
+          let rowTop = null
+
+          for (const { segment, index } of graphemes.segment(text)) {
+            if (segment === '\n') {
+              lines.push(text.slice(start, index))
+              start = index + 1
+              rowTop = null
+              continue
+            }
+
+            range.setStart(content, index)
+            range.setEnd(content, index + segment.length)
+            const rect = range.getClientRects()[0]
+            if (!rect) continue
+
+            // 同一行的备用字体可能有不同的高度，用行高区分实际换行。
+            if (rowTop !== null && rect.top - rowTop > halfLineHeight) {
+              lines.push(text.slice(start, index))
+              start = index
+              rowTop = null
+            }
+            rowTop ??= rect.top
+          }
+          lines.push(text.slice(start))
+
+          const marker = document.createElement('span')
+          marker.style.display = 'inline-block'
+          mirror.replaceChildren('字', marker)
+          const baseline = marker.getBoundingClientRect().top - mirror.getBoundingClientRect().top
+          return { lines, baseline }
+        } finally {
+          mirror.remove()
+        }
+      }
+
+      function drawLine(context, line, x, y, tabWidth) {
+        let offset = 0
+        const parts = line.split('\t')
+        for (const part of parts) {
+          context.fillText(part, x + offset, y)
+          offset += context.measureText(part).width
+          offset = (Math.floor(offset / tabWidth) + 1) * tabWidth
+        }
+      }
+
+      async function renderNote(editor) {
+        const text = editor.value
+        const initialStyle = getComputedStyle(editor)
+        const font = `${initialStyle.fontWeight} ${initialStyle.fontSize} ${initialStyle.fontFamily}`
+        await document.fonts.load(font, text)
+
+        const style = getComputedStyle(editor)
+        const padding = Math.min(32, parseFloat(style.paddingLeft))
+        const textWidth = editor.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+        const lineHeight = parseFloat(style.lineHeight)
+        const width = Math.ceil(textWidth + 2 * padding)
+        const maxHeight = Math.min(MAX_IMAGE_SIDE, MAX_IMAGE_PIXELS / width) - 2 * padding
+        const { lines, baseline } = measureLines(text, style, textWidth, maxHeight)
+        const height = Math.ceil(lines.length * lineHeight + 2 * padding)
+        const maxScale = Math.min(
+          MAX_IMAGE_SIDE / width,
+          MAX_IMAGE_SIDE / height,
+          Math.sqrt(MAX_IMAGE_PIXELS / (width * height)),
+        )
+        if (maxScale < 1) throw new ImageTooLongError()
+
+        const scale = Math.min(2, maxScale)
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.floor(width * scale)
+        canvas.height = Math.floor(height * scale)
+
+        try {
+          const context = canvas.getContext('2d')
+          if (!context) throw new Error('Canvas unavailable')
+
+          context.scale(scale, scale)
+          context.fillStyle = style.backgroundColor
+          context.fillRect(0, 0, width, height)
+          context.fillStyle = style.color
+          context.font = font
+          context.textAlign = 'left'
+          const tabWidth = context.measureText(' ').width * parseInt(style.tabSize, 10)
+
+          for (const [index, line] of lines.entries()) {
+            const y = padding + baseline + index * lineHeight
+            if (line.includes('\t')) {
+              drawLine(context, line, padding, y, tabWidth)
+            } else {
+              context.fillText(line, padding, y)
+            }
+          }
+
+          const image = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+          if (!image) throw new Error('PNG unavailable')
+          return new File([image], 'Notepad.png', { type: 'image/png' })
+        } finally {
+          canvas.width = 0
+          canvas.height = 0
+        }
+      }
+
+      async function saveImage(file) {
+        if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [file] })) {
+          try {
+            await navigator.share({ files: [file] })
+            return
+          } catch (error) {
+            if (error.name === 'AbortError') return
+          }
+        }
+
+        const url = URL.createObjectURL(file)
+        const link = document.createElement('a')
+        link.href = url
+        link.download = file.name
+        document.body.append(link)
+        link.click()
+        link.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 30_000)
+      }
+
+      const editor = document.querySelector('#note')
+      const exportButton = document.querySelector('#export')
+      const status = document.querySelector('#export-status')
+
+      function updateExportButton() {
+        exportButton.hidden = editor.value.length === 0
+        status.textContent = ''
+      }
+
+      function resetNote() {
+        editor.value = ''
+        editor.scrollTop = 0
+        updateExportButton()
+      }
+
+      editor.addEventListener('input', updateExportButton)
+      window.addEventListener('pagehide', resetNote)
+      window.addEventListener('pageshow', (event) => {
+        if (event.persisted) resetNote()
+      })
+
+      resetNote()
+      if (matchMedia('(hover: hover) and (pointer: fine)').matches) {
+        editor.focus({ preventScroll: true })
+      }
+
+      const viewport = window.visualViewport
+      if (viewport) {
+        const updateViewport = () => {
+          const paper = editor.parentElement
+          if (viewport.scale === 1) {
+            paper.style.setProperty('--viewport-top', `${viewport.offsetTop}px`)
+            paper.style.setProperty('--viewport-height', `${viewport.height}px`)
+          }
+        }
+
+        viewport.addEventListener('resize', updateViewport)
+        viewport.addEventListener('scroll', updateViewport)
+        updateViewport()
+      }
+
+      exportButton.addEventListener('pointerdown', (event) => {
+        // 触摸导出按钮时保留编辑焦点，避免键盘提前收起。
+        if (document.activeElement === editor) event.preventDefault()
+      })
+
+      exportButton.addEventListener('click', async () => {
+        if (exportButton.getAttribute('aria-busy') === 'true' || !editor.value) return
+
+        exportButton.setAttribute('aria-busy', 'true')
+        status.textContent = ''
+        try {
+          await saveImage(await renderNote(editor))
+        } catch (error) {
+          status.textContent = error instanceof ImageTooLongError
+            ? '内容太长，超出了单张图片的尺寸限制。正文仍在这里。'
+            : '长图生成失败，请再试一次。'
+        } finally {
+          exportButton.removeAttribute('aria-busy')
+        }
+      })
+    </script>
+  </body>
+</html>
